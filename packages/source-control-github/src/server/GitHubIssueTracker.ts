@@ -1,7 +1,8 @@
 import * as Effect from "effect/Effect";
+import * as RequestResolver from "effect/RequestResolver";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { GraphQLClient, GraphQLClientError, GraphQLGroup } from "effect/graphql";
+import { GraphQLClient, GraphQLClientError, GraphQLGroup, GraphQLResolver } from "effect/graphql";
 import {
   IssueTrackerKind,
   type IssueCapabilities,
@@ -33,6 +34,7 @@ import {
   toIssueComments,
   toIssueDetail,
   toIssueSearch,
+  toSummary,
 } from "./gitHubIssueJson.ts";
 
 const KIND = IssueTrackerKind.make("github");
@@ -63,6 +65,15 @@ const statusesRefused = (error: IssueTrackerError) =>
   );
 
 const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/;
+
+const issueNumber = (key: string) => {
+  const number = Number(key);
+  return /^[1-9]\d*$/.test(key) && Number.isSafeInteger(number) && number <= 2_147_483_647
+    ? number
+    : null;
+};
+
+const SUMMARY_ALIASES_PER_REQUEST = 25;
 
 /** Quoted, so no character in it can start a qualifier of its own. */
 function quotedTerm(value: string): string {
@@ -179,10 +190,8 @@ export const make = Effect.gen(function* () {
     operation: string,
   ) {
     const repo = yield* repository(input.scope, operation);
-    const number = Number(input.key);
-    if (!/^[1-9]\d*$/.test(input.key) || !Number.isSafeInteger(number) || number > 2_147_483_647) {
-      return yield* notFound(operation);
-    }
+    const number = issueNumber(input.key);
+    if (number === null) return yield* notFound(operation);
     return { ...repo, number, path: `repos/${repo.owner}/${repo.name}/issues/${number}` };
   });
 
@@ -224,6 +233,14 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  // GitHub has no lookup by many issue numbers; aliases read a page of linked issues in one request.
+  const summaryResolver = GraphQLResolver.aliased(client.IssueSummary, {
+    batchKey: GitHubGraphQlClient.batchKey,
+  }).pipe(RequestResolver.batchN(SUMMARY_ALIASES_PER_REQUEST));
+  const summaryWithStatusResolver = GraphQLResolver.aliased(client.IssueSummaryWithStatus, {
+    batchKey: GitHubGraphQlClient.batchKey,
+  }).pipe(RequestResolver.batchN(SUMMARY_ALIASES_PER_REQUEST));
+
   // As sets: GitHub applies a name asked for twice once.
   const sameNames = (wanted: ReadonlyArray<string>, applied: ReadonlyArray<string>) => {
     const names = new Set(wanted.map((name) => name.trim().toLowerCase()));
@@ -262,6 +279,35 @@ export const make = Effect.gen(function* () {
             : legacy;
         }),
       ),
+
+    getIssueSummaries: Effect.fn("GitHubIssueTracker.getIssueSummaries")(function* (input) {
+      const { owner, name } = yield* repository(input.scope, "getIssueSummaries");
+      const numbers = new Set(input.keys.flatMap((key) => issueNumber(key) ?? []));
+      const read = (number: number) => {
+        const variables = { owner, name, number };
+        const legacy = GraphQLResolver.request(variables, summaryResolver).pipe(
+          graphql(input.host, "getIssueSummaries"),
+          Effect.map((result) => result.repository?.issue ?? null),
+        );
+        return (
+          asksStatuses(input.host)
+            ? GraphQLResolver.request(variables, summaryWithStatusResolver).pipe(
+                graphql(input.host, "getIssueSummaries"),
+                Effect.map((result) => result.repository?.issue ?? null),
+                Effect.catchIf(statusesRefused, () => legacy),
+              )
+            : legacy
+        ).pipe(
+          // An unreadable issue, or a number that names a pull request, stays unknown.
+          Effect.catchIf(
+            (error) => error.reason === "not-found",
+            () => Effect.succeed(null),
+          ),
+        );
+      };
+      const issues = yield* Effect.forEach(numbers, read, { concurrency: "unbounded" });
+      return issues.flatMap((issue) => (issue === null ? [] : [toSummary(issue)]));
+    }),
 
     getIssue: Effect.fn("GitHubIssueTracker.getIssue")(function* (input) {
       const { owner, name, number } = yield* issue(input, "getIssue");
