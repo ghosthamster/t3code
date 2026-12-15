@@ -3005,17 +3005,33 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const readBranchPickerRefs = Effect.fn("GitVcsDriver.readBranchPickerRefs")(
     function* (cwd: string) {
+      // show-ref checks that every object exists, even for private checkpoints we discard.
+      // Git 2.45+ can enumerate HEAD and refs together without opening their objects.
+      const includeRootRefs = yield* gitAtLeast(cwd, 45);
       const result = yield* executeGit(
         "GitVcsDriver.readBranchPickerRefs",
         cwd,
-        ["show-ref", "--head"],
+        includeRootRefs
+          ? [
+              "for-each-ref",
+              "--include-root-refs",
+              "--format=%(objectname) %(refname)",
+              `--exclude=${CHECKPOINT_REFS_PREFIX_SLASH}**`,
+              "HEAD",
+              "refs/",
+            ]
+          : ["show-ref", "--head"],
         {
           allowNonZeroExit: true,
           maxOutputBytes: REF_SNAPSHOT_MAX_OUTPUT_BYTES,
         },
       );
-      if (result.exitCode !== 0 || result.stdoutTruncated) return null;
-      const visibleRefs = filterPrivateCheckpointRefs(result.stdout);
+      if (result.exitCode !== 0 || result.stdoutTruncated || result.stderr || !result.stdout) {
+        return null;
+      }
+      const visibleRefs = includeRootRefs
+        ? result.stdout
+        : filterPrivateCheckpointRefs(result.stdout);
       const symbolicHead = yield* executeGit(
         "GitVcsDriver.readBranchPickerRefs",
         cwd,
